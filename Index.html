@@ -2093,7 +2093,6 @@
       };
 
       const LOCAL_ADMIN_USER = 'ctgudang';
-      const LOCAL_ADMIN_PASS = '123321';
       const DEFAULT_MIN_STOCK = 5;
 
       const IS_GAS_ENV = Boolean(typeof google !== 'undefined' && google.script && google.script.run);
@@ -2261,6 +2260,17 @@
             reject(new Error('Google Apps Script environment not detected.'));
             return;
           }
+          const protectedMethods = [
+            'saveTransaction', 'deleteTransaction', 'importMasterBatch',
+            'restoreDatabase', 'resetDatabase', 'saveSettings', 'saveStockOpnameBatch'
+          ];
+          if (protectedMethods.includes(methodName)) {
+            if (!authSession || authSession.role !== 'admin' || !authSession.token) {
+              reject(new Error('Sesi Admin tidak tersedia. Silakan login kembali.'));
+              return;
+            }
+            args.push(authSession.token);
+          }
           const runner = google.script.run
             .withSuccessHandler((res) => {
               if (res && res.ok === false) {
@@ -2387,7 +2397,7 @@
         if (!raw) return false;
         try {
           const parsed = JSON.parse(raw);
-          if (parsed && (parsed.role === 'admin' || parsed.role === 'visitor')) {
+          if (parsed && (parsed.role === 'visitor' || (parsed.role === 'admin' && typeof parsed.token === 'string' && parsed.token))) {
             authSession = parsed;
             el.loginOverlay.classList.add('hidden');
             applyRoleUI();
@@ -6139,21 +6149,12 @@
             el.btnSubmitAdminLogin.textContent = 'Memeriksa...';
             try {
               const res = await callGasServer('verifyAdminLogin', uname, pwd);
-              completeLogin({ role: 'admin', username: res.username || LOCAL_ADMIN_USER });
+              if (!res || !res.token) throw new Error('Server tidak mengembalikan sesi Admin yang valid.');
+              completeLogin({ role: 'admin', username: res.username || LOCAL_ADMIN_USER, token: res.token });
               showToast('Selamat datang, Admin!', 'success');
             } catch (err) {
-              if (err && err.isMissingMethod) {
-                if (uname.toLowerCase() === LOCAL_ADMIN_USER && pwd === LOCAL_ADMIN_PASS) {
-                  completeLogin({ role: 'admin', username: LOCAL_ADMIN_USER });
-                  showToast('Login berhasil. Perbarui & deploy ulang Code.gs versi baru agar semua fitur tersimpan.', 'warning');
-                } else {
-                  el.loginErrorMsg.textContent = 'Username atau password Admin salah.';
-                  el.loginErrorMsg.classList.remove('hidden');
-                }
-              } else {
-                el.loginErrorMsg.textContent = err.message || 'Username atau password Admin salah.';
-                el.loginErrorMsg.classList.remove('hidden');
-              }
+              el.loginErrorMsg.textContent = err.message || 'Username atau password Admin salah.';
+              el.loginErrorMsg.classList.remove('hidden');
             } finally {
               el.btnSubmitAdminLogin.disabled = false;
               el.btnSubmitAdminLogin.textContent = 'Masuk sebagai Admin';
@@ -6161,13 +6162,8 @@
             return;
           }
 
-          if (uname.toLowerCase() === LOCAL_ADMIN_USER && pwd === LOCAL_ADMIN_PASS) {
-            completeLogin({ role: 'admin', username: LOCAL_ADMIN_USER });
-            showToast('Selamat datang, Admin!', 'success');
-          } else {
-            el.loginErrorMsg.textContent = 'Username atau password Admin salah.';
-            el.loginErrorMsg.classList.remove('hidden');
-          }
+          el.loginErrorMsg.textContent = 'Login Admin hanya tersedia melalui deployment Google Apps Script yang sudah dikonfigurasi.';
+          el.loginErrorMsg.classList.remove('hidden');
         });
 
         // Header Auth Switch / Keluar
