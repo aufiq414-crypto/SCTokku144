@@ -9,8 +9,90 @@
  * ============================================================================
  */
 
-var SCTOKKU_ADMIN_USER = 'ctgudang';
-var SCTOKKU_ADMIN_PASS = '123321';
+var SCTOKKU_AUTH_PROPERTY_USER = 'SCTOKKU_ADMIN_USER';
+var SCTOKKU_AUTH_PROPERTY_PASSWORD = 'SCTOKKU_ADMIN_PASSWORD';
+var SCTOKKU_AUTH_PROPERTY_SECRET = 'SCTOKKU_AUTH_SECRET';
+var SCTOKKU_AUTH_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * Jalankan SATU KALI secara manual dari editor Apps Script sebelum deploy.
+ * Password baru ditampilkan pada Execution log hanya saat pertama dibuat.
+ * Jangan pernah membagikan log atau menyimpan password di source code.
+ */
+function initializeSecurityCredentials_() {
+  var props = PropertiesService.getScriptProperties();
+  var existingPassword = props.getProperty(SCTOKKU_AUTH_PROPERTY_PASSWORD);
+  if (existingPassword) {
+    Logger.log('Keamanan sudah diinisialisasi. Password tidak ditampilkan ulang.');
+    return;
+  }
+  var password = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  var secret = Utilities.getUuid() + Utilities.getUuid() + Utilities.getUuid();
+  props.setProperties({
+    SCTOKKU_ADMIN_USER: 'ctgudang',
+    SCTOKKU_ADMIN_PASSWORD: password,
+    SCTOKKU_AUTH_SECRET: secret
+  }, false);
+  Logger.log('ADMIN USERNAME: ctgudang');
+  Logger.log('ADMIN PASSWORD BARU (simpan sekarang): ' + password);
+}
+
+/** Membuat token Admin bertanda tangan HMAC yang diverifikasi pada setiap API mutasi. */
+function createAdminToken_(username) {
+  var props = PropertiesService.getScriptProperties();
+  var secret = props.getProperty(SCTOKKU_AUTH_PROPERTY_SECRET);
+  if (!secret) throw new Error('Keamanan belum diinisialisasi. Jalankan initializeSecurityCredentials_ dari editor Apps Script.');
+  var now = Date.now();
+  var payload = Utilities.base64EncodeWebSafe(JSON.stringify({
+    sub: username,
+    iat: now,
+    exp: now + SCTOKKU_AUTH_TOKEN_TTL_MS
+  }));
+  var signature = Utilities.base64EncodeWebSafe(
+    Utilities.computeHmacSha256Signature(payload, secret)
+  );
+  return payload + '.' + signature;
+}
+
+/** Memverifikasi tanda tangan, identitas, dan masa berlaku token Admin. */
+function verifyAdminToken_(token) {
+  try {
+    if (typeof token !== 'string' || token.length > 2048) return false;
+    var parts = token.split('.');
+    if (parts.length !== 2) return false;
+    var props = PropertiesService.getScriptProperties();
+    var secret = props.getProperty(SCTOKKU_AUTH_PROPERTY_SECRET);
+    var expectedUser = props.getProperty(SCTOKKU_AUTH_PROPERTY_USER);
+    if (!secret || !expectedUser) return false;
+    var expectedSignature = Utilities.base64EncodeWebSafe(
+      Utilities.computeHmacSha256Signature(parts[0], secret)
+    );
+    if (expectedSignature.length !== parts[1].length) return false;
+    var diff = 0;
+    for (var i = 0; i < expectedSignature.length; i++) {
+      diff |= expectedSignature.charCodeAt(i) ^ parts[1].charCodeAt(i);
+    }
+    if (diff !== 0) return false;
+    var payload = JSON.parse(Utilities.newBlob(
+      Utilities.base64DecodeWebSafe(parts[0])
+    ).getDataAsString('UTF-8'));
+    var now = Date.now();
+    return payload && payload.sub === expectedUser &&
+      typeof payload.iat === 'number' && typeof payload.exp === 'number' &&
+      payload.iat <= now + 60000 && payload.exp > now &&
+      payload.exp - payload.iat <= SCTOKKU_AUTH_TOKEN_TTL_MS;
+  } catch (err) {
+    return false;
+  }
+}
+
+/** Menolak panggilan API Admin yang tidak membawa sesi server-side valid. */
+function requireAdminSession_(token) {
+  if (!verifyAdminToken_(token)) {
+    return { ok: false, error: 'Sesi Admin tidak valid atau sudah kedaluwarsa. Silakan login kembali.' };
+  }
+  return null;
+}
 
 /**
  * Entry point Web App Google Apps Script.
@@ -26,7 +108,7 @@ function doGet() {
     .evaluate()
     .setTitle('SCToKKu — Dashboard Stock Gudang & Pencatatan Barang')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=5, viewport-fit=cover')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    ;
 }
 
 /**
@@ -40,10 +122,16 @@ function include(filename) {
  * Verifikasi login Admin (Visitor tidak memerlukan password).
  */
 function verifyAdminLogin(username, password) {
+  var props = PropertiesService.getScriptProperties();
+  var expectedUser = String(props.getProperty(SCTOKKU_AUTH_PROPERTY_USER) || '').trim().toLowerCase();
+  var expectedPassword = props.getProperty(SCTOKKU_AUTH_PROPERTY_PASSWORD) || '';
   var u = String(username || '').trim().toLowerCase();
   var p = String(password || '');
-  if (u === SCTOKKU_ADMIN_USER && p === SCTOKKU_ADMIN_PASS) {
-    return { ok: true, role: 'admin', username: SCTOKKU_ADMIN_USER };
+  if (!expectedUser || !expectedPassword || !props.getProperty(SCTOKKU_AUTH_PROPERTY_SECRET)) {
+    return { ok: false, error: 'Login belum dikonfigurasi. Administrator perlu menjalankan setup keamanan di Apps Script.' };
+  }
+  if (u === expectedUser && p === expectedPassword) {
+    return { ok: true, role: 'admin', username: expectedUser, token: createAdminToken_(expectedUser) };
   }
   return { ok: false, error: 'Username atau password Admin salah.' };
 }
@@ -518,7 +606,9 @@ function getInitialData() {
 /**
  * Menyimpan transaksi baru atau memperbarui transaksi yang sudah ada.
  */
-function saveTransaction(payload) {
+function saveTransaction(payload, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
 
@@ -628,7 +718,9 @@ function saveTransaction(payload) {
 /**
  * Menghapus satu transaksi berdasarkan ID.
  */
-function deleteTransaction(trxId) {
+function deleteTransaction(trxId, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
 
@@ -658,7 +750,9 @@ function deleteTransaction(trxId) {
 /**
  * Impor batch Master Barang (Kolom A–G) beserta Saldo Awal / Qty (termasuk Qty 0).
  */
-function importMasterBatch(items, mode) {
+function importMasterBatch(items, mode, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
 
@@ -756,7 +850,9 @@ function importMasterBatch(items, mode) {
 /**
  * Memulihkan database dari Backup JSON atau Excel.
  */
-function restoreDatabase(payload, mode) {
+function restoreDatabase(payload, mode, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
 
@@ -814,7 +910,9 @@ function restoreDatabase(payload, mode) {
 /**
  * Mengosongkan sheet Transaksi & Opname_Log (dan Master_Barang jika resetMasterToo === true).
  */
-function resetDatabase(resetMasterToo) {
+function resetDatabase(resetMasterToo, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
 
@@ -837,7 +935,9 @@ function resetDatabase(resetMasterToo) {
 /**
  * Menyimpan pengaturan Minimum Stock default & per-barang (tidak mengikat, hanya untuk peringatan/notifikasi).
  */
-function saveSettings(payload) {
+function saveSettings(payload, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
 
@@ -895,7 +995,9 @@ function saveSettings(payload) {
  * - Baik posisi sama (selisih = 0) maupun ada selisih tetap dicatat ke sheet Opname_Log
  *   sebagai bukti bahwa Stock Opname telah dikontrol.
  */
-function saveStockOpnameBatch(items, tglOpname, picLabel) {
+function saveStockOpnameBatch(items, tglOpname, picLabel, authToken) {
+  var authError = requireAdminSession_(authToken);
+  if (authError) return authError;
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
 
